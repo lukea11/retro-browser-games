@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Retro Tennis</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Press Start 2P', monospace;
+    }
+    canvas {
+      display: block;
+      image-rendering: pixelated;
+    }
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas" width="700" height="600"></canvas>
+<script>
+// ─── Constants ────────────────────────────────────────────────────────────────
+const C = document.getElementById('gameCanvas');
+const ctx = C.getContext('2d');
+
+const COURT_LEFT   = 20;
+const COURT_RIGHT  = 680;
+const COURT_TOP    = 70;
+const COURT_BOTTOM = 530;
+const COURT_CENTER_X = 350;
+const NET_Y        = 275;
+const PLAYER_Y     = 505;
+const OPPONENT_Y   = 95;
+const HIT_ZONE_Y   = 30;
+const HIT_ZONE_X   = 55;
+const PLAYER_SPEED = 220;
+const AI_VISUAL_SPEED = 300;
+
+const SPEED_CONFIG = {
+  slow:    { base: 3.5, mult: 1.0, cap: 6.0 },
+  fast:    { base: 4.2, mult: 1.8, cap: 9.0 },
+  fastest: { base: 5.0, mult: 3.0, cap: 14.0 },
+};
+
+const AnimState = {
+  IDLE: 'IDLE', MOVE_LEFT: 'MOVE_LEFT', MOVE_RIGHT: 'MOVE_RIGHT',
+  FOREHAND: 'FOREHAND', BACKHAND: 'BACKHAND',
+  SERVE_TOSS: 'SERVE_TOSS', SERVE_SWING: 'SERVE_SWING',
+};
+
+const SKIN_COLORS   = ['#F4C68A', '#C68642', '#8D5524'];
+const SHIRT_COLORS  = ['#3498db', '#e74c3c', '#2ecc71', '#9b59b6'];
+const HAIR_COLORS   = ['#2c1810', '#e8c170', '#cc4444'];
+
+// ─── State ────────────────────────────────────────────────────────────────────
+const gameState = {
+  screen: 'MENU',
+  difficulty: 'slow',
+  menuIndex: 0,
+  customizeIndex: 0,
+  server: 'player',
+  servePhase: null,
+  serveTimer: 0,
+  pointWinner: null,
+  pointOverTimer: 0,
+  scores: { player: 0, opponent: 0 },
+  rallyCount: 0,
+};
+
+const playerConfig = {
+  skinColorIdx: 0,
+  shirtColorIdx: 0,
+  hairColorIdx: 0,
+  handedness: 'right',
+};
+
+const player = {
+  x: COURT_CENTER_X, y: PLAYER_Y,
+  animState: AnimState.IDLE, animTimer: 0, swingDir: null,
+};
+
+const opponent = {
+  x: COURT_CENTER_X, y: OPPONENT_Y,
+  animState: AnimState.IDLE, animTimer: 0,
+};
+
+const ball = {
+  x: COURT_CENTER_X, y: NET_Y,
+  vx: 0, vy: 0,
+  radius: 5, inPlay: false, currentSpeed: 0,
+  prevX: COURT_CENTER_X, prevY: NET_Y,
+};
+
+// Toss ball (visible during serve toss phase)
+const tossBall = { x: 0, y: 0, vy: 0, active: false };
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+const keys = {};
+let spaceConsumed = false;
+
+window.addEventListener('keydown', e => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space','Enter'].includes(e.code)) {
+    e.preventDefault();
+  }
+  if (!keys[e.code]) {
+    keys[e.code] = true;
+    handleKeyPress(e.code);
+  }
+});
+window.addEventListener('keyup', e => {
+  keys[e.code] = false;
+  if (e.code === 'Space') spaceConsumed = false;
+});
+
+function handleKeyPress(code) {
+  if (gameState.screen === 'MENU') handleMenuKey(code);
+  else if (gameState.screen === 'CUSTOMIZE') handleCustomizeKey(code);
+  else if (gameState.screen === 'SERVE_SELECT') handleServeSelectKey(code);
+  else if (gameState.screen === 'PLAYING') handlePlayingKey(code);
+  else if (gameState.screen === 'POINT_OVER' || gameState.screen === 'GAME_OVER') {
+    if (code === 'Space' || code === 'Enter') advanceFromEnd();
+  }
+}
+
+function handleMenuKey(code) {
+  const items = ['play', 'difficulty', 'customize'];
+  if (code === 'ArrowUp')   gameState.menuIndex = (gameState.menuIndex - 1 + 3) % 3;
+  if (code === 'ArrowDown') gameState.menuIndex = (gameState.menuIndex + 1) % 3;
+  if (code === 'Enter' || code === 'Space') {
+    if (gameState.menuIndex === 0) startGame();
+    else if (gameState.menuIndex === 1) cycleDifficulty();
+    else if (gameState.menuIndex === 2) gameState.screen = 'CUSTOMIZE';
+  }
+  if (code === 'ArrowLeft' && gameState.menuIndex === 1) cycleDifficulty(-1);
+  if (code === 'ArrowRight' && gameState.menuIndex === 1) cycleDifficulty(1);
+}
+
+function cycleDifficulty(dir = 1) {
+  const levels = ['slow', 'fast', 'fastest'];
+  const i = levels.indexOf(gameState.difficulty);
+  gameState.difficulty = levels[(i + dir + 3) % 3];
+}
+
+function handleCustomizeKey(code) {
+  const rows = 4;
+  if (code === 'ArrowUp')   gameState.customizeIndex = (gameState.customizeIndex - 1 + rows) % rows;
+  if (code === 'ArrowDown') gameState.customizeIndex = (gameState.customizeIndex + 1) % rows;
+  if (code === 'ArrowLeft' || code === 'ArrowRight') {
+    const dir = code === 'ArrowLeft' ? -1 : 1;
+    if (gameState.customizeIndex === 0) playerConfig.skinColorIdx  = (playerConfig.skinColorIdx  + dir + 3) % 3;
+    if (gameState.customizeIndex === 1) playerConfig.shirtColorIdx = (playerConfig.shirtColorIdx + dir + 4) % 4;
+    if (gameState.customizeIndex === 2) playerConfig.hairColorIdx  = (playerConfig.hairColorIdx  + dir + 3) % 3;
+    if (gameState.customizeIndex === 3) playerConfig.handedness = playerConfig.handedness === 'right' ? 'left' : 'right';
+  }
+  if (code === 'Escape' || code === 'Enter') gameState.screen = 'MENU';
+}
+
+function handleServeSelectKey(code) {
+  if (code === 'ArrowLeft' || code === 'ArrowRight') {
+    gameState.server = gameState.server === 'player' ? 'opponent' : 'player';
+  }
+  if (code === 'Space' || code === 'Enter') beginRound();
+}
+
+function handlePlayingKey(code) {
+  if (code === 'Space' && !spaceConsumed) {
+    spaceConsumed = true;
+    if (gameState.servePhase === 'TOSS') triggerToss();
+    else if (gameState.servePhase === 'SWING') triggerServeSwing();
+  }
+}
+
+function startGame() {
+  gameState.scores = { player: 0, opponent: 0 };
+  gameState.screen = 'SERVE_SELECT';
+}
+
+function beginRound() {
+  gameState.screen = 'PLAYING';
+  gameState.rallyCount = 0;
+  player.x = COURT_CENTER_X;
+  opponent.x = COURT_CENTER_X;
+  player.animState = AnimState.IDLE; player.animTimer = 0;
+  opponent.animState = AnimState.IDLE; opponent.animTimer = 0;
+  ball.inPlay = false;
+  tossBall.active = false;
+
+  if (gameState.server === 'player') {
+    gameState.servePhase = 'TOSS';
+    ball.x = player.x; ball.y = PLAYER_Y - 40;
+    ball.vx = 0; ball.vy = 0;
+  } else {
+    gameState.servePhase = 'OPP_WAIT';
+    gameState.serveTimer = 800;
+    ball.x = opponent.x; ball.y = OPPONENT_Y + 30;
+    ball.vx = 0; ball.vy = 0;
+  }
+}
+
+function triggerToss() {
+  if (gameState.servePhase !== 'TOSS') return;
+  tossBall.x = player.x;
+  tossBall.y = PLAYER_Y - 30;
+  tossBall.vy = -2.5;
+  tossBall.active = true;
+  player.animState = AnimState.SERVE_TOSS;
+  player.animTimer = 0;
+  gameState.servePhase = 'SWING';
+}
+
+function triggerServeSwing() {
+  if (gameState.servePhase !== 'SWING') return;
+  tossBall.active = false;
+  player.animState = AnimState.SERVE_SWING;
+  player.animTimer = 300;
+  gameState.servePhase = 'IN_FLIGHT';
+
+  const cfg = SPEED_CONFIG[gameState.difficulty];
+  const speed = cfg.base * cfg.mult;
+  ball.x = player.x;
+  ball.y = PLAYER_Y - 40;
+  ball.currentSpeed = speed;
+  const angle = (Math.random() - 0.5) * 0.5;
+  ball.vx = speed * Math.sin(angle);
+  ball.vy = -speed * Math.cos(angle);
+  clampBallAngle(ball, OPPONENT_Y);
+  ball.inPlay = true;
+}
+
+function advanceFromEnd() {
+  if (gameState.screen === 'POINT_OVER') {
+    if (gameState.scores.player >= 7 || gameState.scores.opponent >= 7) {
+      gameState.screen = 'GAME_OVER';
+    } else {
+      gameState.server = gameState.pointWinner;
+      gameState.screen = 'SERVE_SELECT';
+    }
+  } else if (gameState.screen === 'GAME_OVER') {
+    gameState.scores = { player: 0, opponent: 0 };
+    gameState.screen = 'MENU';
+  }
+}
+
+// ─── Ball Physics ─────────────────────────────────────────────────────────────
+function clampBallAngle(b, targetY) {
+  const dist = Math.abs(targetY - b.y);
+  if (dist < 1) return;
+  const projectedX = b.x + (b.vx / Math.abs(b.vy)) * dist;
+  const clampedX = Math.max(COURT_LEFT + 20, Math.min(COURT_RIGHT - 20, projectedX));
+  b.vx = (clampedX - b.x) / dist * Math.abs(b.vy);
+}
+
+function launchBall(hitter, isOpponent) {
+  const cfg = SPEED_CONFIG[gameState.difficulty];
+  gameState.rallyCount++;
+  const rallySpdBoost = Math.min(gameState.rallyCount * 0.15, cfg.cap - cfg.base * cfg.mult);
+  const speed = Math.min(cfg.base * cfg.mult + rallySpdBoost, cfg.cap);
+  ball.currentSpeed = speed;
+
+  const maxOffset = 198;
+  let offset = ball.x - hitter.x;
+  if (!isOpponent && hitter.swingDir === 'BACKHAND') offset *= 0.8;
+  offset = Math.max(-maxOffset, Math.min(maxOffset, offset));
+  const angle = (offset / maxOffset) * (Math.PI / 3);
+
+  ball.vx = speed * Math.sin(angle);
+  if (isOpponent) {
+    ball.vy = speed * Math.cos(angle); // downward
+    clampBallAngle(ball, PLAYER_Y);
+  } else {
+    ball.vy = -speed * Math.cos(angle); // upward
+    clampBallAngle(ball, OPPONENT_Y);
+  }
+}
+
+function updateBall(delta) {
+  if (!ball.inPlay) return;
+  const fps60 = delta * 60;
+  ball.prevX = ball.x;
+  ball.prevY = ball.y;
+  ball.x += ball.vx * fps60;
+  ball.y += ball.vy * fps60;
+
+  // Side walls
+  if (ball.x <= COURT_LEFT + ball.radius) { ball.x = COURT_LEFT + ball.radius; ball.vx = Math.abs(ball.vx); }
+  if (ball.x >= COURT_RIGHT - ball.radius) { ball.x = COURT_RIGHT - ball.radius; ball.vx = -Math.abs(ball.vx); }
+
+  // Swept check: did ball cross player Y zone this frame?
+  if (ball.vy > 0 && ball.prevY < PLAYER_Y + HIT_ZONE_Y && ball.y >= PLAYER_Y - HIT_ZONE_Y) {
+    checkPlayerHit();
+  }
+  // Swept check: did ball cross opponent Y zone?
+  if (ball.vy < 0 && ball.prevY > OPPONENT_Y - HIT_ZONE_Y && ball.y <= OPPONENT_Y + HIT_ZONE_Y) {
+    checkOpponentHit();
+  }
+
+  // Ball exits court (miss)
+  if (ball.y > COURT_BOTTOM + 20) pointScored('opponent');
+  if (ball.y < COURT_TOP - 20) pointScored('player');
+}
+
+function checkPlayerHit() {
+  if (!ball.inPlay || ball.vy < 0) return; // ball moving away
+  const inX = Math.abs(ball.x - player.x) <= HIT_ZONE_X;
+  if (!inX) return; // miss — ball will exit COURT_BOTTOM
+
+  const swing = determineSwing(player, ball.x);
+  player.swingDir = swing;
+  player.animState = swing === 'FOREHAND' ? AnimState.FOREHAND : AnimState.BACKHAND;
+  player.animTimer = 300;
+  launchBall(player, false);
+}
+
+function checkOpponentHit() {
+  if (!ball.inPlay || ball.vy > 0) return;
+  opponent.animState = AnimState.FOREHAND;
+  opponent.animTimer = 300;
+  launchBall(opponent, true);
+}
+
+function determineSwing(p, ballX) {
+  const ballOnRight = ballX > p.x;
+  if (playerConfig.handedness === 'right') return ballOnRight ? 'FOREHAND' : 'BACKHAND';
+  return ballOnRight ? 'BACKHAND' : 'FOREHAND';
+}
+
+function pointScored(winner) {
+  if (gameState.screen !== 'PLAYING') return;
+  ball.inPlay = false;
+  gameState.scores[winner]++;
+  gameState.pointWinner = winner;
+  gameState.screen = 'POINT_OVER';
+  gameState.pointOverTimer = 1800;
+}
+
+// ─── Opponent AI ──────────────────────────────────────────────────────────────
+function opponentAI(delta) {
+  if (!ball.inPlay) return;
+  const dx = ball.x - opponent.x;
+  const dist = Math.abs(dx);
+  if (dist > 3) {
+    const step = Math.min(AI_VISUAL_SPEED * delta, dist);
+    opponent.x += Math.sign(dx) * step;
+    if (opponent.animTimer <= 0) {
+      opponent.animState = dx < 0 ? AnimState.MOVE_LEFT : AnimState.MOVE_RIGHT;
+    }
+  } else {
+    if (opponent.animTimer <= 0) opponent.animState = AnimState.IDLE;
+  }
+  opponent.x = Math.max(COURT_LEFT + 15, Math.min(COURT_RIGHT - 15, opponent.x));
+}
+
+// ─── Serve Handling ───────────────────────────────────────────────────────────
+function handleServe(delta) {
+  if (gameState.server === 'opponent') {
+    handleOpponentServe(delta);
+  } else {
+    // Player serve: update toss ball physics
+    if (tossBall.active) {
+      tossBall.y += tossBall.vy * delta * 60;
+      tossBall.vy += 0.08; // gravity on toss
+      // If toss ball falls back below start and no swing → reset to TOSS
+      if (tossBall.y > PLAYER_Y - 25 && gameState.servePhase === 'SWING') {
+        gameState.servePhase = 'TOSS';
+        tossBall.active = false;
+        player.animState = AnimState.IDLE;
+        player.animTimer = 0;
+      }
+    }
+  }
+}
+
+function handleOpponentServe(delta) {
+  gameState.serveTimer -= delta * 1000;
+  if (gameState.servePhase === 'OPP_WAIT' && gameState.serveTimer <= 0) {
+    gameState.servePhase = 'OPP_TOSS';
+    opponent.animState = AnimState.SERVE_TOSS;
+    opponent.animTimer = 0;
+    gameState.serveTimer = 600;
+  } else if (gameState.servePhase === 'OPP_TOSS' && gameState.serveTimer <= 0) {
+    gameState.servePhase = 'OPP_SWING';
+    opponent.animState = AnimState.SERVE_SWING;
+    opponent.animTimer = 300;
+    gameState.serveTimer = 300;
+  } else if (gameState.servePhase === 'OPP_SWING' && gameState.serveTimer <= 0) {
+    const cfg = SPEED_CONFIG[gameState.difficulty];
+    const speed = cfg.base * cfg.mult;
+    ball.x = opponent.x;
+    ball.y = OPPONENT_Y + 30;
+    ball.currentSpeed = speed;
+    const angle = (Math.random() - 0.5) * 0.5;
+    ball.vx = speed * Math.sin(angle);
+    ball.vy = speed * Math.cos(angle);
+    clampBallAngle(ball, PLAYER_Y);
+    ball.inPlay = true;
+    gameState.servePhase = 'IN_FLIGHT';
+  }
+}
+
+// ─── Player Movement ──────────────────────────────────────────────────────────
+function processPlayerMovement(delta) {
+  if (gameState.servePhase === 'IN_FLIGHT' || (gameState.server === 'player' && (gameState.servePhase === 'TOSS' || gameState.servePhase === 'SWING'))) {
+    let moved = false;
+    if (keys['ArrowLeft']) {
+      player.x -= PLAYER_SPEED * delta;
+      if (player.animTimer <= 0) player.animState = AnimState.MOVE_LEFT;
+      moved = true;
+    }
+    if (keys['ArrowRight']) {
+      player.x += PLAYER_SPEED * delta;
+      if (player.animTimer <= 0) player.animState = AnimState.MOVE_RIGHT;
+      moved = true;
+    }
+    if (!moved && player.animTimer <= 0) player.animState = AnimState.IDLE;
+    player.x = Math.max(COURT_LEFT + 15, Math.min(COURT_RIGHT - 15, player.x));
+
+    if (tossBall.active) {
+      tossBall.x = player.x;
+    }
+  }
+}
+
+// ─── Animation Updates ────────────────────────────────────────────────────────
+function updateAnimations(delta) {
+  const ms = delta * 1000;
+  [player, opponent].forEach(p => {
+    if (p.animTimer > 0) {
+      p.animTimer -= ms;
+      if (p.animTimer <= 0) {
+        p.animTimer = 0;
+        p.animState = AnimState.IDLE;
+      }
+    }
+  });
+}
+
+// ─── Drawing Utilities ────────────────────────────────────────────────────────
+function fillText(text, x, y, size, color, align = 'center') {
+  ctx.font = `${size}px "Press Start 2P"`;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.fillText(text, x, y);
+}
+
+function drawRoundRect(x, y, w, h, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+}
+
+// ─── Court Drawing ────────────────────────────────────────────────────────────
+function drawCourt() {
+  // Court surface
+  ctx.fillStyle = '#2d5a27';
+  ctx.fillRect(COURT_LEFT, COURT_TOP, COURT_RIGHT - COURT_LEFT, COURT_BOTTOM - COURT_TOP);
+
+  // Boundary lines
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(COURT_LEFT, COURT_TOP, COURT_RIGHT - COURT_LEFT, COURT_BOTTOM - COURT_TOP);
+
+  // Center line (vertical)
+  ctx.beginPath();
+  ctx.moveTo(COURT_CENTER_X, COURT_TOP);
+  ctx.lineTo(COURT_CENTER_X, COURT_BOTTOM);
+  ctx.stroke();
+
+  // Service lines
+  ctx.beginPath();
+  ctx.moveTo(COURT_LEFT, NET_Y);
+  ctx.lineTo(COURT_RIGHT, NET_Y);
+  ctx.stroke();
+
+  // Net posts
+  ctx.fillStyle = '#888';
+  ctx.fillRect(COURT_LEFT - 4, NET_Y - 8, 8, 16);
+  ctx.fillRect(COURT_RIGHT - 4, NET_Y - 8, 8, 16);
+
+  // Net
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(COURT_LEFT, NET_Y - 4, COURT_RIGHT - COURT_LEFT, 4);
+  ctx.fillStyle = '#aaa';
+  ctx.fillRect(COURT_LEFT, NET_Y, COURT_RIGHT - COURT_LEFT, 3);
+
+  // Net grid lines
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 1;
+  for (let nx = COURT_LEFT + 20; nx < COURT_RIGHT; nx += 20) {
+    ctx.beginPath();
+    ctx.moveTo(nx, NET_Y - 4);
+    ctx.lineTo(nx, NET_Y + 3);
+    ctx.stroke();
+  }
+}
+
+function drawScoreboard() {
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, 700, 52);
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(0, 0, 700, 52);
+
+  fillText(`OPP  ${gameState.scores.opponent}`, 200, 32, 10, '#ff6b35');
+  fillText('VS', 350, 32, 8, '#555');
+  fillText(`YOU  ${gameState.scores.player}`, 500, 32, 10, SHIRT_COLORS[playerConfig.shirtColorIdx]);
+
+  const diffColors = { slow: '#2ecc71', fast: '#f1c40f', fastest: '#e74c3c' };
+  fillText(gameState.difficulty.toUpperCase(), 660, 32, 6, diffColors[gameState.difficulty], 'right');
+}
+
+// ─── Character Drawing ────────────────────────────────────────────────────────
+function getArmAngle(anim, timer, isOpponent) {
+  const t = timer > 0 ? 1 - timer / 300 : 1;
+  // Angles: 0 = right, positive = clockwise
+  let angle;
+  switch (anim) {
+    case AnimState.FOREHAND:    angle = Math.PI * 0.1 + t * Math.PI * 0.5; break;
+    case AnimState.BACKHAND:    angle = Math.PI * 0.9 - t * Math.PI * 0.5; break;
+    case AnimState.SERVE_TOSS:  angle = -Math.PI * 0.5; break;
+    case AnimState.SERVE_SWING: angle = -Math.PI * 0.5 + t * Math.PI * 0.9; break;
+    case AnimState.MOVE_LEFT:   angle = Math.PI * 0.7; break;
+    case AnimState.MOVE_RIGHT:  angle = Math.PI * 0.3; break;
+    default:                    angle = Math.PI * 0.15; break;
+  }
+  return isOpponent ? angle + Math.PI : angle;
+}
+
+function drawPlayer(p, isOpponent) {
+  const skin  = isOpponent ? '#F4C68A' : SKIN_COLORS[playerConfig.skinColorIdx];
+  const shirt = isOpponent ? '#ff6b35' : SHIRT_COLORS[playerConfig.shirtColorIdx];
+  const hair  = isOpponent ? '#2c1810' : HAIR_COLORS[playerConfig.hairColorIdx];
+
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  if (isOpponent) ctx.scale(1, -1);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(2, 4, 10, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Body
+  ctx.fillStyle = shirt;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 11, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Shorts
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-9, 6, 18, 8);
+
+  // Legs
+  ctx.fillStyle = skin;
+  ctx.fillRect(-7, 13, 5, 7);
+  ctx.fillRect(2, 13, 5, 7);
+
+  // Shoes
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(-8, 19, 6, 4);
+  ctx.fillRect(2, 19, 6, 4);
+
+  // Head
+  ctx.fillStyle = skin;
+  ctx.beginPath();
+  ctx.arc(0, -22, 10, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Hair
+  ctx.fillStyle = hair;
+  ctx.beginPath();
+  ctx.arc(0, -27, 9, Math.PI, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(-9, -29, 18, 8);
+
+  // Eyes
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-5, -24, 3, 3);
+  ctx.fillRect(2, -24, 3, 3);
+
+  // Arm and racket
+  const armAngle = getArmAngle(p.animState, p.animTimer, false);
+  const armLen = 13;
+  const armX = 6 * (isOpponent ? -1 : 1);
+  const armEndX = armX + Math.cos(armAngle) * armLen;
+  const armEndY = -10 + Math.sin(armAngle) * armLen;
+
+  ctx.strokeStyle = skin;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(armX, -10);
+  ctx.lineTo(armEndX, armEndY);
+  ctx.stroke();
+
+  // Racket
+  ctx.save();
+  ctx.translate(armEndX, armEndY);
+  ctx.rotate(armAngle - Math.PI * 0.5);
+  ctx.fillStyle = '#c8a850';
+  ctx.fillRect(-4, -12, 8, 5);
+  ctx.fillStyle = '#8B6914';
+  ctx.fillRect(-3, -7, 6, 14);
+  // Strings
+  ctx.strokeStyle = '#eeeeaa';
+  ctx.lineWidth = 0.5;
+  for (let s = -2; s <= 2; s += 2) {
+    ctx.beginPath(); ctx.moveTo(s, -11); ctx.lineTo(s, -3); ctx.stroke();
+  }
+  for (let s = -10; s <= -5; s += 2) {
+    ctx.beginPath(); ctx.moveTo(-3, s); ctx.lineTo(3, s); ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.restore();
+}
+
+// ─── Ball Drawing ─────────────────────────────────────────────────────────────
+function drawBall() {
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(ball.x + 2, ball.y + 3, ball.radius, ball.radius * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Ball
+  ctx.fillStyle = '#ccff00';
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Shine
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.beginPath();
+  ctx.arc(ball.x - 1.5, ball.y - 1.5, 2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawTossBall() {
+  if (!tossBall.active) return;
+  ctx.fillStyle = '#ccff00';
+  ctx.beginPath();
+  ctx.arc(tossBall.x, tossBall.y, 5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ─── Screen Renderers ─────────────────────────────────────────────────────────
+function renderMenu() {
+  // Background
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, 700, 600);
+
+  // Title
+  fillText('RETRO', 350, 110, 28, '#ccff00');
+  fillText('TENNIS', 350, 148, 28, '#ffffff');
+
+  // Decorative court lines
+  ctx.strokeStyle = '#2d5a27';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(60, 60, 580, 480);
+  ctx.beginPath(); ctx.moveTo(60, 300); ctx.lineTo(640, 300); ctx.stroke();
+  ctx.fillStyle = '#2d5a27';
+  ctx.fillRect(60, 296, 580, 8);
+
+  // Mini player icons
+  const miniPlayer = { x: 350, y: 400, animState: AnimState.FOREHAND, animTimer: 0 };
+  drawPlayer(miniPlayer, false);
+  const miniOpp = { x: 350, y: 190, animState: AnimState.FOREHAND, animTimer: 0 };
+  drawPlayer(miniOpp, true);
+
+  // Ball in menu
+  ctx.fillStyle = '#ccff00';
+  ctx.beginPath(); ctx.arc(350, 295, 6, 0, Math.PI * 2); ctx.fill();
+
+  // Menu items
+  const items = [
+    '> PLAY',
+    `> DIFFICULTY: ${gameState.difficulty.toUpperCase()}`,
+    '> CUSTOMIZE',
+  ];
+  items.forEach((item, i) => {
+    const selected = i === gameState.menuIndex;
+    const col = selected ? '#ffffff' : '#555';
+    const label = selected ? item : item.replace('>', ' ');
+    fillText(label, 350, 470 + i * 38, 9, col);
+  });
+
+  fillText('ARROWS + ENTER', 350, 582, 6, '#333');
+}
+
+function renderCustomize() {
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, 700, 600);
+
+  fillText('CUSTOMIZE', 350, 60, 14, '#ccff00');
+
+  // Preview player
+  const preview = { x: 580, y: 320, animState: AnimState.IDLE, animTimer: 0 };
+  drawPlayer(preview, false);
+
+  const rowLabels = ['SKIN', 'SHIRT', 'HAIR', 'HAND'];
+  const rowY = [140, 220, 300, 380];
+
+  rowLabels.forEach((label, i) => {
+    const selected = i === gameState.customizeIndex;
+    fillText((selected ? '> ' : '  ') + label, 60, rowY[i], 9, selected ? '#fff' : '#666', 'left');
+
+    if (i === 0) {
+      SKIN_COLORS.forEach((c, j) => {
+        drawSwatch(200 + j * 50, rowY[i] - 18, 30, 30, c, playerConfig.skinColorIdx === j && selected);
+      });
+    } else if (i === 1) {
+      SHIRT_COLORS.forEach((c, j) => {
+        drawSwatch(200 + j * 50, rowY[i] - 18, 30, 30, c, playerConfig.shirtColorIdx === j && selected);
+      });
+    } else if (i === 2) {
+      HAIR_COLORS.forEach((c, j) => {
+        drawSwatch(200 + j * 50, rowY[i] - 18, 30, 30, c, playerConfig.hairColorIdx === j && selected);
+      });
+    } else {
+      ['LEFT', 'RIGHT'].forEach((h, j) => {
+        const active = (playerConfig.handedness === h.toLowerCase()) && selected;
+        drawRoundRect(200 + j * 110, rowY[i] - 18, 90, 30, 4,
+          active ? '#ccff00' : '#222', active ? '#ccff00' : '#444');
+        fillText(h, 245 + j * 110, rowY[i] + 1, 7, active ? '#000' : '#888');
+      });
+    }
+  });
+
+  fillText('ARROWS TO NAVIGATE   ENTER TO BACK', 350, 550, 6, '#333');
+}
+
+function drawSwatch(x, y, w, h, color, selected) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+  if (selected) {
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - 2, y - 2, w + 4, h + 4);
+  }
+}
+
+function renderServeSelect() {
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, 700, 600);
+
+  fillText('WHO SERVES?', 350, 120, 14, '#ccff00');
+
+  const playerSel = gameState.server === 'player';
+
+  drawRoundRect(80, 200, 240, 100, 8,
+    playerSel ? '#1a3a1a' : '#111', playerSel ? '#ccff00' : '#333');
+  fillText('YOU', 200, 255, 12, playerSel ? '#ccff00' : '#555');
+
+  drawRoundRect(380, 200, 240, 100, 8,
+    !playerSel ? '#3a1a0a' : '#111', !playerSel ? '#ff6b35' : '#333');
+  fillText('OPPONENT', 500, 255, 8, !playerSel ? '#ff6b35' : '#555');
+
+  // Arrow indicators
+  fillText('<', 65, 255, 14, '#555');
+  fillText('>', 640, 255, 14, '#555');
+
+  fillText('SPACE / ENTER TO START', 350, 450, 8, '#fff');
+  fillText('ARROW KEYS TO CHOOSE', 350, 490, 7, '#444');
+
+  // Score reminder
+  fillText(`FIRST TO 7 WINS`, 350, 560, 7, '#333');
+}
+
+function renderPointOver(delta) {
+  gameState.pointOverTimer -= delta * 1000;
+
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, 700, 600);
+
+  const winner = gameState.pointWinner;
+  const label = winner === 'player' ? 'YOU WIN THE POINT!' : 'OPPONENT WINS!';
+  const col   = winner === 'player' ? '#ccff00' : '#ff6b35';
+
+  drawRoundRect(150, 220, 400, 120, 10, '#111', col);
+  fillText(label, 350, 272, 9, col);
+  fillText(`${gameState.scores.opponent}  VS  ${gameState.scores.player}`, 350, 308, 10, '#fff');
+
+  if (gameState.pointOverTimer <= 0) {
+    if (gameState.scores.player >= 7 || gameState.scores.opponent >= 7) {
+      gameState.screen = 'GAME_OVER';
+    } else {
+      gameState.server = winner;
+      gameState.screen = 'SERVE_SELECT';
+    }
+  }
+}
+
+function renderGameOver() {
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, 700, 600);
+
+  const playerWon = gameState.scores.player >= 7;
+  const title = playerWon ? 'YOU WIN!' : 'GAME OVER';
+  const col   = playerWon ? '#ccff00' : '#e74c3c';
+
+  fillText(title, 350, 180, 22, col);
+
+  fillText(`${gameState.scores.opponent}`, 240, 310, 40, '#ff6b35');
+  fillText('VS', 350, 310, 16, '#444');
+  fillText(`${gameState.scores.player}`, 460, 310, 40, playerWon ? '#ccff00' : '#fff');
+
+  fillText('OPP', 240, 360, 8, '#ff6b35');
+  fillText('YOU', 460, 360, 8, SHIRT_COLORS[playerConfig.shirtColorIdx]);
+
+  drawRoundRect(230, 420, 240, 55, 8, '#222', '#555');
+  fillText('PLAY AGAIN', 350, 453, 8, '#fff');
+  fillText('ENTER / SPACE', 350, 530, 7, '#444');
+}
+
+function renderServeHint() {
+  if (gameState.server === 'player') {
+    if (gameState.servePhase === 'TOSS') {
+      fillText('SPACE: TOSS', 350, 570, 7, 'rgba(255,255,255,0.5)');
+    } else if (gameState.servePhase === 'SWING') {
+      fillText('SPACE: SERVE!', 350, 570, 7, '#ccff00');
+    }
+  }
+}
+
+// ─── Game Loop ────────────────────────────────────────────────────────────────
+let lastTime = 0;
+
+function gameLoop(ts) {
+  const delta = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, 700, 600);
+
+  switch (gameState.screen) {
+    case 'MENU':
+      renderMenu();
+      break;
+    case 'CUSTOMIZE':
+      renderCustomize();
+      break;
+    case 'SERVE_SELECT':
+      renderServeSelect();
+      break;
+    case 'PLAYING':
+      drawCourt();
+      drawScoreboard();
+      updateAnimations(delta);
+      processPlayerMovement(delta);
+      if (gameState.servePhase !== 'IN_FLIGHT') {
+        handleServe(delta);
+      } else {
+        updateBall(delta);
+        opponentAI(delta);
+      }
+      drawPlayer(opponent, true);
+      drawPlayer(player, false);
+      if (gameState.servePhase === 'IN_FLIGHT' || gameState.servePhase === 'OPP_SWING' || gameState.servePhase === 'OPP_TOSS') {
+        // Draw ball at serve position for opponent wind-up
+        if (!ball.inPlay) {
+          ctx.fillStyle = '#ccff00';
+          ctx.beginPath(); ctx.arc(opponent.x, OPPONENT_Y + 30, 5, 0, Math.PI * 2); ctx.fill();
+        } else {
+          drawBall();
+        }
+      } else if (ball.inPlay) {
+        drawBall();
+      }
+      drawTossBall();
+      renderServeHint();
+      break;
+    case 'POINT_OVER':
+      drawCourt();
+      drawScoreboard();
+      drawPlayer(opponent, true);
+      drawPlayer(player, false);
+      renderPointOver(delta);
+      break;
+    case 'GAME_OVER':
+      renderGameOver();
+      break;
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+document.fonts.ready.then(() => {
+  lastTime = performance.now();
+  requestAnimationFrame(gameLoop);
+});
+</script>
+</body>
+</html>
