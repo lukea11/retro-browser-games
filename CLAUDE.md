@@ -48,12 +48,18 @@ Player swings automatically when ball enters a `HIT_ZONE_X = 55px` × `HIT_ZONE_
 
 ## Git Workflow
 
-Commit and push after every meaningful change:
+**Commit and push to GitHub after every meaningful unit of work.** This is required — not optional — so that progress is never lost and any state can be restored.
+
+What counts as a commit point: completing a feature, fixing a bug, finishing a refactor, or any change that leaves the code in a working state. Do not batch multiple unrelated changes into one commit.
+
+Commit message format — one concise subject line describing *what changed and why*:
 
 ```bash
-git add <files>
-git commit -m "short description"
+git add <specific files>
+git commit -m "fix serve toss reset when ball falls before swing"
 git push
 ```
+
+Never use `git add -A` or `git add .` without first checking `git status` to confirm only intended files are staged.
 
 Remote: `git@github.com:lukea11/retro-browser-games.git` (SSH, branch `main`).
